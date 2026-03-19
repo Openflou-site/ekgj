@@ -1,0 +1,94 @@
+name: Build APK Release (Speed Optimized)
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v4
+
+      - name: 🏗 Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: 🏗 Install pnpm
+        run: npm install -g pnpm
+
+      - name: 🏗 Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: 📦 Install Dependencies
+        run: |
+          pnpm config set shamefully-hoist true
+          pnpm install --no-frozen-lockfile
+
+      - name: 🏗 Prebuild
+        run: npx expo prebuild --platform android --no-install
+
+      - name: 🔧 Speed & Memory Optimization
+        run: |
+          # Ограничиваем использование памяти Gradle
+          echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=512m -XX:+HeapDumpOnOutOfMemoryError" >> android/gradle.properties
+          # Запрещаем параллельную сборку C++, чтобы не вылетать по памяти
+          echo "android.overridePathCheck=true" >> android/gradle.properties
+          
+          # Наш проверенный патч для Stripe и JitPack
+          find . -name "build.gradle" -type f -exec sed -i 's/com.stripe:stripe-android:+/com.stripe:stripe-android:21.12.0/g' {} +
+          find . -name "build.gradle" -type f -exec sed -i 's/com.stripe:financial-connections:+/com.stripe:financial-connections:21.12.0/g' {} +
+
+          cat <<EOF > android/build.gradle
+          buildscript {
+              ext {
+                  buildToolsVersion = "35.0.0"
+                  minSdkVersion = 24
+                  compileSdkVersion = 35
+                  targetSdkVersion = 35
+                  ndkVersion = "27.0.12077973"
+                  kotlinVersion = "2.0.0"
+              }
+              repositories { google(); mavenCentral() }
+              dependencies {
+                  classpath('com.android.tools.build:gradle:8.8.2')
+                  classpath('com.facebook.react:react-native-gradle-plugin')
+                  classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.0.0")
+                  classpath("org.jetbrains.kotlin:compose-compiler-gradle-plugin:2.0.0")
+              }
+          }
+          allprojects {
+              repositories { google(); mavenCentral() }
+              configurations.all {
+                  resolutionStrategy {
+                      force 'com.stripe:stripe-android:21.12.0'
+                      force 'com.stripe:financial-connections:21.12.0'
+                  }
+              }
+          }
+          EOF
+
+          # ГЛАВНОЕ: Оставляем только одну архитектуру (arm64-v8a)
+          FILE_APP="android/app/build.gradle"
+          sed -i '/defaultConfig {/a \        multiDexEnabled true' $FILE_APP
+          sed -i '/release {/a \            ndk { abiFilters "arm64-v8a" }' $FILE_APP
+          # Отключаем генерацию бандлов для экономии времени
+          echo "android.bundle.enableUncompressedNativeLibs=false" >> android/gradle.properties
+
+      - name: 🚀 Build Release APK
+        env:
+          NODE_ENV: production
+          _JAVA_OPTIONS: "-Xmx4g"
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: 📂 Upload Result
+        uses: actions/upload-artifact@v4
+        with:
+          name: NaurokHelper-Optimized
+          path: android/app/build/outputs/apk/release/app-release.apk
